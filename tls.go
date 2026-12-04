@@ -4,8 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 
-	"golang.org/x/crypto/acme"
-	"golang.org/x/crypto/acme/autocert"
+	"github.com/mholt/acmez/v3"
 	"golang.org/x/net/idna"
 )
 
@@ -23,7 +22,10 @@ type TLSConfig struct {
 
 	ACMEDirectoryURL string   `json:"acme_dir_url"`
 	ACMEHosts        []string `json:"acme_hosts"`
-	ACMECacheDir     string   `json:"acme_cache_dir"`
+
+	// ACMECacheDir stores CertMagic data in an ezserver-certmagic subdirectory.
+	// Existing autocert cache files are left untouched. Empty means memory only.
+	ACMECacheDir string `json:"acme_cache_dir"`
 }
 
 // Clone produces a deep copy of a TLSConfig object.
@@ -40,11 +42,12 @@ func (c *TLSConfig) Clone() *TLSConfig {
 }
 
 // ToConfig turns a TLSConfig into a tls.Config.
-func (c *TLSConfig) ToConfig() (*tls.Config, *autocert.Manager, error) {
+// If the returned ACMEManager is non-nil, call Stop when it is no longer needed.
+func (c *TLSConfig) ToConfig() (*tls.Config, *ACMEManager, error) {
 	var err error
 	res := &tls.Config{}
 
-	res.NextProtos = []string{"http/1.1", "h2", acme.ALPNProto}
+	res.NextProtos = []string{"http/1.1", "h2", acmez.ACMETLS1Protocol}
 
 	res.Certificates = make([]tls.Certificate, 1)
 	res.Certificates[0], err = tls.X509KeyPair([]byte(c.Default.Certificate),
@@ -75,17 +78,11 @@ func (c *TLSConfig) ToConfig() (*tls.Config, *autocert.Manager, error) {
 		res.RootCAs = pool
 	}
 
-	var manager *autocert.Manager
+	var manager *ACMEManager
 	if len(c.ACMEHosts) > 0 {
-		manager = &autocert.Manager{
-			Prompt:     autocert.AcceptTOS,
-			HostPolicy: autocert.HostWhitelist(c.ACMEHosts...),
-		}
-		if c.ACMEDirectoryURL != "" {
-			manager.Client = &acme.Client{DirectoryURL: c.ACMEDirectoryURL}
-		}
-		if c.ACMECacheDir != "" {
-			manager.Cache = autocert.DirCache(c.ACMECacheDir)
+		manager, err = newACMEManager(c)
+		if err != nil {
+			return nil, nil, err
 		}
 		res.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if name, err := idna.Lookup.ToASCII(hello.ServerName); err == nil {

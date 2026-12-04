@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-
-	"golang.org/x/crypto/acme/autocert"
 )
 
 // HTTPS is an HTTPS server instance which can listen on one port at a time.
@@ -17,7 +15,7 @@ type HTTPS struct {
 	config *TLSConfig
 
 	managerLock sync.RWMutex
-	manager     *autocert.Manager
+	manager     *ACMEManager
 }
 
 // NewHTTPS creates a new HTTPS server with a given handler.
@@ -48,6 +46,25 @@ func (h *HTTPS) Start(port int) error {
 	return h.startInternal(port)
 }
 
+// Stop stops accepting HTTPS connections and stops certificate maintenance.
+func (h *HTTPS) Stop() error {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	return h.stopInternal()
+}
+
+func (h *HTTPS) stopInternal() error {
+	err := h.HTTP.stopInternal()
+	h.managerLock.Lock()
+	manager := h.manager
+	h.manager = nil
+	h.managerLock.Unlock()
+	if manager != nil {
+		manager.Stop()
+	}
+	return err
+}
+
 // TLSConfig returns the TLSConfig for the server.
 func (h *HTTPS) TLSConfig() *TLSConfig {
 	h.mutex.RLock()
@@ -67,11 +84,7 @@ func (h *HTTPS) HandleAutocertRequest(w http.ResponseWriter, r *http.Request) bo
 		return false
 	}
 
-	handled := true
-	handler := func(w http.ResponseWriter, r *http.Request) {
-		handled = false
-	}
-	manager.HTTPHandler(http.HandlerFunc(handler)).ServeHTTP(w, r)
+	handled := manager.issuer.HandleHTTPChallenge(w, r)
 	if handled {
 		log.Printf("handling autocert request succeeded %v %s %s", w.Header(), r.URL, r.RemoteAddr)
 	}
@@ -90,18 +103,19 @@ func (h *HTTPS) startInternal(port int) error {
 		return err
 	}
 
-	if manager != nil {
-		// Tip off the manager that we want to use the
-		// HTTP verification method.
-		manager.HTTPHandler(nil)
-	}
-	h.managerLock.Lock()
-	h.manager = manager
-	h.managerLock.Unlock()
-
 	tcpListener, err := net.Listen("tcp", ":"+strconv.Itoa(port))
 	if err != nil {
+		if manager != nil {
+			manager.Stop()
+		}
 		return err
+	}
+	h.managerLock.Lock()
+	oldManager := h.manager
+	h.manager = manager
+	h.managerLock.Unlock()
+	if oldManager != nil {
+		oldManager.Stop()
 	}
 	listener := tls.NewListener(tcpListener, config)
 	h.listener = &listener
